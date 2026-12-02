@@ -16,7 +16,7 @@
 
 const assert = require("assert");
 const path = require("path");
-const { runPostReviewComments, safeFence, fencedBlock, lineSpan, sameCommentSpan, overlapsHistory, resolveThreshold, DEFAULT_OVERLAP_THRESHOLD, newCommentId, getPostedCommentIds, computeRetryDelayMs, formatWarnings, resolveBatchSize, sortToSendDeterministically, chunkArray, buildRunTags, DEFAULT_BATCH_SIZE, buildBadge, buildBadgeImage, SEVERITY_BADGE_COLOR, sanitizeMetadata, buildPolicy, routeComment, formatComment, formatCommentMarkdown, NO_ROUTING, CATEGORIES, SEVERITIES, SEVERITY_RANK, parseDiffHunkRanges, classifyCommentAgainstDiff, describeCommentLocation, isLineResolutionFailure, getPrDiffHunks, SUMMARY_MARKER, buildCheckpointMarker, parseCheckpointMarker, validateCheckpointPayload, readCheckpointComment, resolveCheckpointRange, isCheckpointAuthorOurs, isSummaryAuthorOurs, preserveCheckpointMarker, tailForComment, MAX_COMMENT_STDERR_CHARS } = require(path.join(__dirname, "post-review-comments.js"));
+const { runPostReviewComments, safeFence, fencedBlock, lineSpan, sameCommentSpan, overlapsHistory, resolveThreshold, DEFAULT_OVERLAP_THRESHOLD, newCommentId, getPostedCommentIds, computeRetryDelayMs, formatWarnings, resolveBatchSize, sortToSendDeterministically, chunkArray, buildRunTags, DEFAULT_BATCH_SIZE, buildBadge, buildBadgeImage, SEVERITY_BADGE_COLOR, sanitizeMetadata, buildPolicy, routeComment, formatComment, formatCommentMarkdown, NO_ROUTING, CATEGORIES, SEVERITIES, SEVERITY_RANK, parseDiffHunkRanges, classifyCommentAgainstDiff, describeCommentLocation, isLineResolutionFailure, getPrDiffHunks, SUMMARY_MARKER, buildCheckpointMarker, parseCheckpointMarker, validateCheckpointPayload, readCheckpointComment, resolveCheckpointRange, isCheckpointAuthorOurs, isSummaryAuthorOurs, preserveCheckpointMarker, wrapFindingsBlock, carryEarlierFindings, tailForComment, MAX_COMMENT_STDERR_CHARS } = require(path.join(__dirname, "post-review-comments.js"));
 
 // REVIEW_TAG as the production code builds it for this test's hardcoded run
 // identity (context.runId=undefined -> 0, runAttempt=undefined -> 1). Used as
@@ -2925,6 +2925,8 @@ async function main() {
   await testCheckpointRescueSkipsAmbiguousMarkers();
   await testCheckpointAdvanceRequiresAFingerprint();
   await testSummaryShowsNarrowedRangeLabel();
+  await testNarrowedRunCarriesEarlierFindings();
+  testCarryEarlierFindingsCapsSize();
   await testCheckpointReasonsMatchTheDocs();
   await testActionResolveScriptFallsBackInsteadOfThrowing();
   await testActionScriptFingerprintCoversRepoLocalRules();
@@ -5608,6 +5610,83 @@ async function testSummaryShowsNarrowedRangeLabel() {
   assert.strictEqual(empty.includes("Reviewed `"), false, "an empty range has nothing to label");
   const off = await withRange({ checkpointEnabled: false, rangeMode: "checkpoint", rangeFrom: CK_OLD, rangeTo: CK_NEW }, findings);
   assert.strictEqual(off.includes("Reviewed `"), false, "opt-out runs render today's body");
+}
+
+// A narrowed run reviews only the commits since the last review, and the
+// sticky summary is rewritten wholesale. Without a carry, one small follow-up
+// push replaced a summary holding three findings with "0 finding(s)", and the
+// findings were gone from the PR (orq-ai/evaluatorq#492).
+async function testNarrowedRunCarriesEarlierFindings() {
+  const routed = { route_severity_below: "medium" };
+  const first = {
+    comments: [{ path: "src/a.js", content: "earlier finding", start_line: 3, end_line: 3, severity: "medium" }],
+    manifest: ckManifest({ input: { mode: "range", resolved_head: CK_OLD } }),
+  };
+  const ghFirst = makeGithub({});
+  await runPostReviewComments(Object.assign(
+    { github: ghFirst, context, core: { setOutput() {} }, fs: mockFs(JSON.stringify(first), ""), routeSeverityBelow: routed.route_severity_below },
+    ckRunOptions({ rangeMode: "full", rangeFrom: "", rangeTo: CK_OLD })
+  ));
+  const firstBody = lastSummaryBody(ghFirst);
+  assert.strictEqual(firstBody.includes("earlier finding"), true, "the routed finding lands in the summary");
+
+  const existing = {
+    id: 42,
+    html_url: "http://ex/42",
+    user: { login: "github-actions[bot]", type: "Bot" },
+    performed_via_github_app: { slug: "github-actions" },
+    body: firstBody,
+  };
+  const next = async (over, result) => {
+    const gh = makeGithub({ existingSummary: [existing] });
+    await runPostReviewComments(Object.assign(
+      { github: gh, context, core: { setOutput() {} }, fs: mockFs(JSON.stringify(result), ""), routeSeverityBelow: routed.route_severity_below },
+      ckRunOptions(over)
+    ));
+    return lastSummaryBody(gh);
+  };
+  const narrowed = { rangeMode: "checkpoint", rangeFrom: CK_OLD, rangeTo: CK_NEW };
+  const newHead = { input: { mode: "range", resolved_head: CK_NEW } };
+
+  const clean = await next(narrowed, { comments: [], manifest: ckManifest(newHead) });
+  assert.strictEqual(clean.includes("earlier finding"), true, "a clean narrowed run keeps the earlier findings");
+  assert.strictEqual(clean.includes("### Earlier findings"), true);
+  assert.strictEqual(clean.includes(`Review of \`${CK_OLD.slice(0, 7)}\``), true, "carried findings name the head they came from");
+
+  const more = await next(narrowed, {
+    comments: [{ path: "src/b.js", content: "new finding", start_line: 1, end_line: 1, severity: "low" }],
+    manifest: ckManifest(newHead),
+  });
+  assert.strictEqual(more.includes("new finding"), true);
+  assert.strictEqual(more.includes("earlier finding"), true, "a narrowed run with its own findings keeps the earlier ones too");
+  assert.ok(more.indexOf("new finding") < more.indexOf("### Earlier findings"), "this run's findings come first");
+
+  // A third push carries both earlier blocks, newest first.
+  const third = await (async () => {
+    const gh = makeGithub({ existingSummary: [Object.assign({}, existing, { body: more })] });
+    await runPostReviewComments(Object.assign(
+      { github: gh, context, core: { setOutput() {} }, fs: mockFs(JSON.stringify({ comments: [], manifest: ckManifest({ input: { mode: "range", resolved_head: CK_RESOLVED } }) }), "") },
+      ckRunOptions({ rangeMode: "checkpoint", rangeFrom: CK_NEW, rangeTo: CK_RESOLVED })
+    ));
+    return lastSummaryBody(gh);
+  })();
+  assert.ok(third.indexOf("new finding") !== -1 && third.indexOf("new finding") < third.indexOf("earlier finding"), "both earlier reviews survive, newest first");
+  assert.strictEqual(third.split("### Earlier findings").length, 2, "one Earlier findings section, not one per push");
+
+  const full = await next({ rangeMode: "full", rangeFrom: "", rangeTo: CK_NEW }, { comments: [], manifest: ckManifest(newHead) });
+  assert.strictEqual(full.includes("earlier finding"), false, "a full-range run re-reviewed everything and replaces the summary");
+}
+
+function testCarryEarlierFindingsCapsSize() {
+  const block = (head, text) => wrapFindingsBlock(`\n\n---\n\n${text}`, head);
+  const old = `old${block(CK_NEW, "newer " + "x".repeat(300))}${block(CK_OLD, "OLDBLOCK " + "y".repeat(300))}`;
+  const capped = carryEarlierFindings("new", old, 500);
+  assert.strictEqual(capped.includes("newer"), true, "the newest block is kept");
+  assert.strictEqual(capped.includes("OLDBLOCK"), false, "the oldest block is dropped past the cap");
+  assert.strictEqual(capped.includes("1 older review(s) dropped"), true, "and the drop is said out loud");
+  const rerun = carryEarlierFindings(`new${block(CK_NEW, "again")}`, old);
+  assert.strictEqual(rerun.includes("newer"), false, "a rerun of the same head does not list its findings twice");
+  assert.strictEqual(carryEarlierFindings("new", "no blocks here"), "new", "a summary from before this change carries nothing");
 }
 
 // The resolve step only chooses where the review starts; every failure it

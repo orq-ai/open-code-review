@@ -262,6 +262,12 @@ async function runPostReviewComments({
   // reason unrelated to the marker's usefulness, keep whatever marker the body
   // being replaced already had (preserveCheckpointMarker).
   const preserveMarker = checkpointEnabled && stickySummary;
+  // A narrowed run only saw the commits pushed since the last review, so its
+  // findings are not the whole story. The summary is rewritten wholesale, and
+  // without this the findings of every earlier run vanish on the next push:
+  // a run over one small commit replaces "3 findings" with "0 findings".
+  // Full-range runs re-review everything and so replace, never carry.
+  const carryFindings = checkpointEnabled && stickySummary && rangeMode === "checkpoint";
 
   // One human-visible line naming the range this run actually reviewed, so a
   // reader of the summary is never left thinking the findings cover the whole
@@ -308,6 +314,7 @@ async function runPostReviewComments({
         body,
         sticky: stickySummary,
         preserveMarker,
+        carryFindings,
         appSlug,
         resolveSelfLogin: authenticatedLogin,
         log,
@@ -352,6 +359,7 @@ async function runPostReviewComments({
       body,
       sticky: stickySummary,
       preserveMarker,
+      carryFindings,
       appSlug,
       resolveSelfLogin: authenticatedLogin,
       log,
@@ -556,12 +564,14 @@ async function runPostReviewComments({
     failed: failedCount,
     warnings,
   });
-  summaryBody += formatSummaryComments(commentsWithoutLine);
-  summaryBody += formatSummaryComments(commentsRouted);
+  let findingsBody = formatSummaryComments(commentsWithoutLine);
+  findingsBody += formatSummaryComments(commentsRouted);
   for (const { comment, error } of failedComments) {
-    summaryBody += "\n\n---\n\n";
-    summaryBody += formatCommentMarkdown(comment, error);
+    findingsBody += "\n\n---\n\n";
+    findingsBody += formatCommentMarkdown(comment, error);
   }
+  // Marked with the reviewed head so a later narrowed run can carry it forward.
+  summaryBody += checkpointEnabled && stickySummary ? wrapFindingsBlock(findingsBody, commitSha) : findingsBody;
   if (toSend.length === 0 && stats.skipped > 0) {
     summaryBody += "\n\n---\n\nℹ️ All inline comments overlapped with existing reviews; nothing new was posted.";
   }
@@ -585,6 +595,7 @@ async function runPostReviewComments({
     resolveSelfLogin: authenticatedLogin,
     body: wrapSummary(appendCheckpoint(summaryBody, result.manifest)),
     preserveMarker,
+    carryFindings,
     log,
   });
   if (finalized) stats.summaryUrl = finalized.url;
@@ -1110,6 +1121,7 @@ async function postSummary({
   body,
   sticky,
   preserveMarker = false,
+  carryFindings = false,
   appSlug = "",
   resolveSelfLogin = null,
   log,
@@ -1130,7 +1142,7 @@ async function postSummary({
         owner,
         repo,
         comment_id: existing.id,
-        body: preserveMarker ? preserveCheckpointMarker(fullBody, existing.body) : fullBody,
+        body: rewriteSummaryBody(fullBody, existing.body, { preserveMarker, carryFindings }),
       });
       return { id: updated.id, url: updated.html_url, updated: true };
     }
@@ -1280,11 +1292,12 @@ async function finalizeSummary({
   sticky,
   tag,
   preserveMarker = false,
+  carryFindings = false,
   appSlug = "",
   resolveSelfLogin = null,
   log,
 }) {
-  const keep = (newBody, oldBody) => (preserveMarker ? preserveCheckpointMarker(newBody, oldBody) : newBody);
+  const keep = (newBody, oldBody) => rewriteSummaryBody(newBody, oldBody, { preserveMarker, carryFindings });
   if (anchor && anchor.id != null) {
     const { data: updated } = await github.rest.issues.updateComment({
       owner,
@@ -3049,6 +3062,52 @@ function preserveCheckpointMarker(newBody, oldBody) {
   return found.length === 1 ? `${newBody}\n\n${found[0]}` : newBody;
 }
 
+// ---- Findings carried across narrowed runs ----
+//
+// Each run's findings sit in the summary between two hidden markers that name
+// the head that run reviewed. A narrowed (checkpoint) run copies every block
+// the old summary held into an "Earlier findings" section below its own, so
+// findings survive later pushes until a full-range run replaces them. Blocks
+// are kept newest first and the oldest are dropped past the size cap, which
+// keeps the body well under GitHub's 65536-character comment limit.
+const FINDINGS_BLOCK_RE = /<!-- ocr-findings head=([0-9a-f]{7,40}) -->[\s\S]*?<!-- \/ocr-findings -->/g;
+const MAX_CARRIED_FINDINGS_CHARS = 40000;
+
+function wrapFindingsBlock(content, head) {
+  if (!content || !/^[0-9a-f]{7,40}$/.test(head || "")) return content;
+  return `\n\n<!-- ocr-findings head=${head} -->${content}\n<!-- /ocr-findings -->`;
+}
+
+function carryEarlierFindings(newBody, oldBody, limit = MAX_CARRIED_FINDINGS_CHARS) {
+  if (typeof oldBody !== "string" || oldBody === "") return newBody;
+  const body = newBody || "";
+  // A rerun of the same head must not list its own findings twice.
+  const fresh = new Set([...body.matchAll(FINDINGS_BLOCK_RE)].map((m) => m[1]));
+  const blocks = [...oldBody.matchAll(FINDINGS_BLOCK_RE)].filter((m) => !fresh.has(m[1]));
+  if (blocks.length === 0) return body;
+  const kept = [];
+  let used = 0;
+  for (const m of blocks) {
+    if (used + m[0].length > limit) break;
+    kept.push(m);
+    used += m[0].length;
+  }
+  let section =
+    "\n\n---\n\n### Earlier findings\n\n" +
+    "_From reviews of earlier commits in this PR. This run did not re-check them, so some may already be fixed._";
+  for (const m of kept) section += `\n\n**Review of \`${m[1].slice(0, 7)}\`:**\n\n${m[0]}`;
+  const dropped = blocks.length - kept.length;
+  if (dropped > 0) {
+    section += `\n\n_${dropped} older review(s) dropped to stay under GitHub's comment size limit._`;
+  }
+  return body + section;
+}
+
+function rewriteSummaryBody(newBody, oldBody, { preserveMarker = false, carryFindings = false } = {}) {
+  const body = carryFindings ? carryEarlierFindings(newBody, oldBody) : newBody;
+  return preserveMarker ? preserveCheckpointMarker(body, oldBody) : body;
+}
+
 // Extract the checkpoint payload from a comment body, or null when the body
 // carries no readable checkpoint. Null covers BOTH "no marker at all" (the
 // normal first run on a PR) and "marker present but unusable"; the caller maps
@@ -3438,6 +3497,8 @@ module.exports = {
   isSummaryAuthorOurs,
   makeSelfLoginResolver,
   preserveCheckpointMarker,
+  wrapFindingsBlock,
+  carryEarlierFindings,
   CHECKPOINT_VERSION,
   listBotReviewThreads,
   shouldResolveThread,
